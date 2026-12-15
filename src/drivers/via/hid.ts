@@ -1,5 +1,6 @@
 import type { KeyboardStatus, ViaStatus } from "../keyboard-types.ts";
 import {
+  VIA_COMMAND,
   VIA_REPORT_LENGTH,
   VIA_KEYBOARD_VALUE,
   VIA_LEGACY_LAYER_COUNT,
@@ -54,6 +55,15 @@ export class ViaUnhandledError extends Error {
   }
 }
 
+class ViaTimeoutError extends Error {}
+
+const answers = (frame: Uint8Array, request: Uint8Array, headerLength: number): boolean =>
+  viaReplyMatches(viaIsUnhandled(frame) ? Uint8Array.of(request[0]!, ...frame.subarray(1)) : frame, request, headerLength);
+
+type ViaBoard = { timeouts: Map<string, number>; late: { request: Uint8Array; headerLength: number }[] };
+
+const boards = new Map<string, ViaBoard>();
+
 export interface ViaMatrixSize {
   rows: number;
   cols: number;
@@ -85,8 +95,14 @@ export class ViaHidClient {
     resolve: (frame: Uint8Array) => void;
     reject: (error: Error) => void;
   } | null = null;
+  private readonly board: ViaBoard;
 
-  constructor(device: HIDDevice) { this.device = device; }
+  constructor(device: HIDDevice) {
+    this.device = device;
+    const id = `${device.vendorId}:${device.productId}`;
+    this.board = boards.get(id) ?? { timeouts: new Map(), late: [] };
+    boards.set(id, this.board);
+  }
 
   static isSupported(device: HIDDevice): boolean {
     return ViaHidClient.configCollection(device.collections ?? []) !== null;
@@ -124,11 +140,15 @@ export class ViaHidClient {
   }
 
   private readonly onReport = (event: HIDInputReportEvent): void => {
-    if (event.device !== this.device || !this.pending) return;
+    if (event.device !== this.device) return;
     const frame = new Uint8Array(event.data.buffer, event.data.byteOffset, event.data.byteLength).slice();
+    const late = this.board.late.findIndex(({ request, headerLength }) => answers(frame, request, headerLength));
+    this.board.late = late < 0 ? [] : this.board.late.slice(late + 1);
+    if (late >= 0 || !this.pending) return;
     const { request, headerLength, resolve, reject } = this.pending;
+    if (!answers(frame, request, headerLength)) return;
     if (viaIsUnhandled(frame)) reject(new ViaUnhandledError(request[0]!));
-    else if (viaReplyMatches(frame, request, headerLength)) resolve(frame);
+    else resolve(frame);
   };
 
   private serialized<T>(operation: () => Promise<T>): Promise<T> {
@@ -137,18 +157,19 @@ export class ViaHidClient {
     return next;
   }
 
-  private async call(request: Uint8Array<ArrayBuffer>, headerLength: number): Promise<Uint8Array> {
+  private async call(request: Uint8Array<ArrayBuffer>, headerLength: number, faultOnTimeout = true): Promise<Uint8Array> {
     await this.open();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const reply = new Promise<Uint8Array>((resolve, reject) => {
       this.pending = { request, headerLength, resolve, reject };
-      timer = setTimeout(() => reject(new Error(`Keyboard did not answer VIA command 0x${request[0]!.toString(16)}.`)), REPLY_TIMEOUT_MS);
+      timer = setTimeout(() => reject(new ViaTimeoutError(`Keyboard did not answer VIA command 0x${request[0]!.toString(16)}.`)), REPLY_TIMEOUT_MS);
     });
     try {
       const [frame] = await Promise.all([reply, this.device.sendReport(VIA_REPORT_ID, request)]);
       return frame;
     } catch (error) {
-      if (!(error instanceof ViaUnhandledError)) this.faulted = true;
+      if (!faultOnTimeout && error instanceof ViaTimeoutError) this.board.late.push({ request, headerLength });
+      else if (!(error instanceof ViaUnhandledError)) this.faulted = true;
       throw error;
     } finally {
       clearTimeout(timer);
@@ -156,12 +177,22 @@ export class ViaHidClient {
     }
   }
 
-  private async optional<T>(read: () => Promise<T>): Promise<T | null> {
+  private async optional<T>(reads: Map<string, boolean>, path: readonly number[], read: () => Promise<T>): Promise<T | null> {
+    const skipped = (key: string) => reads.get(key) === false || (this.board.timeouts.get(key) ?? 0) >= 2;
+    if (path.some((_, index) => skipped(path.slice(0, index + 1).join()))) return null;
+    const key = path.join();
     try {
-      return await read();
+      const value = await read();
+      reads.set(key, reads.get(key) ?? true);
+      return value;
     } catch (error) {
-      if (error instanceof ViaUnhandledError) return null;
-      throw error;
+      if (error instanceof ViaTimeoutError) {
+        reads.set(key, false);
+        this.board.timeouts.set(key, (this.board.timeouts.get(key) ?? 0) + 1);
+      }
+      else if (error instanceof ViaUnhandledError) reads.set(key, reads.get(key) ?? true);
+      else throw error;
+      return null;
     }
   }
 
@@ -170,13 +201,13 @@ export class ViaHidClient {
     return this.protocol;
   }
 
-  private async keyboardValue(id: number, resultLength: number): Promise<number[]> {
-    return decodeViaKeyboardValue(await this.call(encodeViaGetKeyboardValue(id), 1), 0, resultLength);
+  private async keyboardValue(id: number, resultLength: number, faultOnTimeout = true): Promise<number[]> {
+    return decodeViaKeyboardValue(await this.call(encodeViaGetKeyboardValue(id), 1, faultOnTimeout), 0, resultLength);
   }
 
-  private async layerCount(): Promise<number> {
+  private async layerCount(faultOnTimeout = true): Promise<number> {
     if ((await this.protocolVersion()) < VIA_PROTOCOL_BETA) return VIA_LEGACY_LAYER_COUNT;
-    return decodeViaLayerCount(await this.call(encodeViaGetLayerCount(), 0));
+    return decodeViaLayerCount(await this.call(encodeViaGetLayerCount(), 0, faultOnTimeout));
   }
 
   private async readBuffer(
@@ -214,13 +245,17 @@ export class ViaHidClient {
   readStatus(): Promise<KeyboardStatus> {
     return this.serialized(async () => {
       const protocolVersion = await this.protocolVersion();
-      const layerCount = await this.optional(() => this.layerCount());
-      const firmwareVersion = await this.optional(async () => viaUint32(await this.keyboardValue(VIA_KEYBOARD_VALUE.firmwareVersion, 4)));
-      const keycodesVersion = await this.optional(async () => viaUint32(await this.keyboardValue(VIA_KEYBOARD_VALUE.keycodesVersion, 4)));
-      const layoutOptions = await this.optional(async () => viaUint32(await this.keyboardValue(VIA_KEYBOARD_VALUE.layoutOptions, 4)));
-      const uptimeMs = await this.optional(async () => viaUint32(await this.keyboardValue(VIA_KEYBOARD_VALUE.uptime, 4)));
-      const macroCount = await this.optional(async () => decodeViaMacroCount(await this.call(encodeViaMacroGetCount(), 0)));
-      const macroBufferSize = await this.optional(async () => decodeViaMacroBufferSize(await this.call(encodeViaMacroGetBufferSize(), 0)));
+      const reads = new Map<string, boolean>();
+      const layerCount = await this.optional(reads, [VIA_COMMAND.getLayerCount], () => this.layerCount(false));
+      const value = (id: number, path = [VIA_COMMAND.getKeyboardValue, id]) =>
+        this.optional(reads, path, async () => viaUint32(await this.keyboardValue(id, 4, false)));
+      const layoutOptions = await value(VIA_KEYBOARD_VALUE.layoutOptions, [VIA_COMMAND.getKeyboardValue]);
+      const firmwareVersion = await value(VIA_KEYBOARD_VALUE.firmwareVersion);
+      const keycodesVersion = await value(VIA_KEYBOARD_VALUE.keycodesVersion);
+      const uptimeMs = await value(VIA_KEYBOARD_VALUE.uptime);
+      const macroCount = await this.optional(reads, [VIA_COMMAND.macroGetCount], async () => decodeViaMacroCount(await this.call(encodeViaMacroGetCount(), 0, false)));
+      const macroBufferSize = await this.optional(reads, [VIA_COMMAND.macroGetCount], async () => decodeViaMacroBufferSize(await this.call(encodeViaMacroGetBufferSize(), 0, false)));
+      for (const [key, answered] of reads) if (answered) this.board.timeouts.set(key, 0);
       const via: ViaStatus = {
         protocolVersion, layerCount, firmwareVersion, keycodesVersion, layoutOptions, uptimeMs, macroCount, macroBufferSize,
       };
