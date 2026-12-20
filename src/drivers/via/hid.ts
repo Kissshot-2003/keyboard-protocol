@@ -44,7 +44,6 @@ import {
   viaReplyMatches,
   viaUint32,
   viaUint32Bytes,
-  isVerifiedViaBoard,
 } from "@openmouse/keyboard-protocol/via";
 
 const REPLY_TIMEOUT_MS = 1500;
@@ -262,7 +261,6 @@ export class ViaHidClient {
       };
       const name = this.device.productName || "VIA keyboard";
       const wireless = VIA_RECEIVER_NAME.test(name);
-      const verified = isVerifiedViaBoard(this.device.vendorId, this.device.productId);
       return {
         brand: "VIA",
         name,
@@ -279,9 +277,6 @@ export class ViaHidClient {
           family: "via",
           settingsReady: false,
           defaultDisplayName: name,
-          ...(verified ? {} : {
-            statusNote: "VIA support is written from the public protocol; this board has not been tested through OpenMouse.",
-          }),
         },
         via,
       };

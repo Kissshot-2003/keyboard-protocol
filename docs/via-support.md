@@ -6,18 +6,11 @@ protocol and the VIA definition format.
 
 ## Hardware verification
 
-Exercised through the OpenMouse UI on these boards:
+Exercised through the OpenMouse UI on one board:
 
 | Board | Id | VIA protocol | Verified |
 | --- | --- | --- | --- |
 | Anvil Native | `7470:0002` | 11 | identity, layout from its VIA definition, keymap read and write, RGB-matrix controls (brightness, effect, speed, colour), macro write and playback |
-| QingLong 4.0 | `362d:1313` | not yet recorded | recognised and connected through OpenMouse 1.9.1 on Windows 11; owner reports the board works normally. Individual write paths are still being checked and will be recorded here as they are confirmed |
-
-Exact vendor/product pairs in this table suppress the generic
-`statusNote` ("this board has not been tested through OpenMouse") in
-`ViaHidClient.readStatus()`. The note remains on every other VIA board.
-A listing means the stated checks were exercised, not that every command is
-verified on that board; the `verified` column is the source of truth for scope.
 
 A Keychron K3 Max RGB (`3434:d030`, VIA protocol 12) was additionally observed
 through Keychron Launcher with read-only triggers — identity, keymap-buffer and

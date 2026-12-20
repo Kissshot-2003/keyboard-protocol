@@ -1300,7 +1300,6 @@ export function parseViaDefinition(source: unknown): ViaDefinition {
 }
 
 export { normalizeRawViaDefinition } from "./definition-file.ts";
-export { VERIFIED_VIA_BOARDS, isVerifiedViaBoard, type VerifiedViaBoard } from "./verified.ts";
 
 export const VIA_USAGE_PAGE = 0xff60;
 export const VIA_USAGE = 0x61;
