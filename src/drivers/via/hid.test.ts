@@ -126,6 +126,24 @@ test("readStatus reports identity and leaves unsupported values null", async () 
   assert.equal(status.connectionType, "Wired");
 });
 
+test("an unverified board carries the not-tested note", async () => {
+  const status = await client(new FakeViaBoard()).readStatus();
+  assert.match(status.ui!.statusNote!, /has not been tested through OpenMouse/);
+});
+
+test("a verified VID/PID pair suppresses the not-tested note but keeps the VIA family UI", async () => {
+  for (const [vendorId, productId] of [[0x7470, 0x0002], [0x362d, 0x1313]]) {
+    const board = new FakeViaBoard();
+    board.vendorId = vendorId;
+    board.productId = productId;
+    const status = await client(board).readStatus();
+    assert.equal(status.ui!.statusNote, undefined);
+    assert.equal(status.ui!.family, "via");
+    assert.equal(status.ui!.settingsReady, false);
+    assert.equal(status.ui!.defaultDisplayName, "Test VIA Board");
+  }
+});
+
 test("a receiver is reported as wireless from its product name", async () => {
   for (const productName of ["2.4G Receiver", "Keyboard Dongle", "Keychron Link", "Wireless Board"]) {
     const board = new FakeViaBoard();
